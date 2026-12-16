@@ -1,0 +1,128 @@
+#!/usr/bin/python3
+"""Start Nautilus with a tab bar that is always visible and has a "+" button.
+
+The layout is taken from the installed Nautilus and libadwaita at every start,
+patched, and given to GLib through G_RESOURCE_OVERLAYS. If a patch does not fit
+(for example after an update), the stock Nautilus starts instead.
+
+Part of nautilus-tabs.
+"""
+import glob
+import os
+import subprocess
+import sys
+
+NAUTILUS = "/usr/bin/nautilus"
+ADWAITA = "/usr/lib/*/libadwaita-1.so.0"
+
+WINDOW_UI = "/org/gnome/nautilus/ui/nautilus-window.ui"
+TOOLBAR_UI = "/org/gnome/nautilus/ui/nautilus-toolbar.ui"
+STYLE_CSS = "/org/gnome/nautilus/style.css"
+TAB_BAR_UI = "/org/gnome/Adwaita/ui/adw-tab-bar.ui"
+
+PATCHES = {
+    WINDOW_UI: [
+        # Put the tabs and the window buttons in a row of their own above the
+        # toolbar, because the toolbar acts on the active tab.
+        (
+            '<child type="top"><object class="NautilusToolbar" id="toolbar">',
+            '<child type="top"><object class="AdwHeaderBar">'
+            '<property name="show-title">false</property><child type="start">'
+            '<object class="AdwTabBar" id="tab_bar"><property name="view">tab_view</property>'
+            '<property name="autohide">false</property><property name="expand-tabs">false</property>'
+            '<property name="end-action-widget"><object class="GtkButton">'
+            '<property name="icon-name">list-add-symbolic</property>'
+            '<property name="tooltip-text" translatable="yes">New Tab</property>'
+            '<property name="action-name">win.new-tab</property>'
+            '<style><class name="flat"/></style></object></property></object>'
+            '</child></object></child>'
+            '<child type="top"><object class="NautilusToolbar" id="toolbar">'
+            # Only a mark for the TOOLBAR_UI patch. It does nothing on this widget.
+            '<property name="receives-default">true</property>',
+        ),
+        (
+            '<child type="top"><object class="AdwTabBar" id="tab_bar">'
+            '<property name="view">tab_view</property></object></child>',
+            "",
+        ),
+        # Nautilus hides the bar in a narrow window. Keep it.
+        ('<setter object="tab_bar" property="visible">false</setter>', ""),
+    ],
+    TOOLBAR_UI: [
+        # No second set of window buttons in the main window. The file dialogs use
+        # the same toolbar without the mark and keep theirs.
+        (
+            '<child><object class="AdwHeaderBar"><child type="title">',
+            '<child><object class="AdwHeaderBar">'
+            + "".join(
+                f'<property name="show-{side}-title-buttons" bind-source="NautilusToolbar"'
+                ' bind-property="receives-default" bind-flags="sync-create|invert-boolean"/>'
+                for side in ("start", "end")
+            )
+            + '<child type="title">',
+        ),
+    ],
+    TAB_BAR_UI: [
+        # Let the tabs take only the width they need, so "+" is next to them.
+        (
+            '<property name="hexpand">True</property><property name="min-content-width">100</property>',
+            '<property name="hexpand">False</property><property name="propagate-natural-width">True</property>'
+            '<property name="min-content-width">100</property>',
+        ),
+    ],
+}
+EXTRA_CSS = b"\ntabbar tab { min-width: 190px; }\n"
+
+
+def patch(text, replacements):
+    for old, new in replacements:
+        if text.count(old) != 1:
+            raise ValueError(f"expected exactly one match: {old[:70]}")
+        text = text.replace(old, new)
+    return text
+
+
+def extract(binary, resource):
+    return subprocess.run(
+        ["gresource", "extract", binary, resource], check=True, capture_output=True
+    ).stdout
+
+
+def prepare(directory):
+    """Write the patched files and return the overlay map {resource: file name}."""
+    binaries = {TAB_BAR_UI: glob.glob(ADWAITA)[0]}
+    files = {
+        resource: patch(extract(binaries.get(resource, NAUTILUS), resource).decode(), patches).encode()
+        for resource, patches in PATCHES.items()
+    }
+    files[STYLE_CSS] = extract(NAUTILUS, STYLE_CSS) + EXTRA_CSS
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    names = {}
+    for resource, data in files.items():
+        names[resource] = name = os.path.basename(resource)
+        # A running Nautilus has these files mapped: replace them, never truncate.
+        temporary = os.path.join(directory, f".{name}.{os.getpid()}")
+        with open(temporary, "wb") as f:
+            f.write(data)
+        os.replace(temporary, os.path.join(directory, name))
+    return names
+
+
+def main():
+    try:
+        directory = os.path.join(os.environ["XDG_RUNTIME_DIR"], "nautilus-tabs")
+        names = prepare(directory)
+        # Programs started from Nautilus inherit the variable but not this
+        # descriptor, so the paths exist only inside Nautilus.
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        os.set_inheritable(fd, True)
+        os.environ["G_RESOURCE_OVERLAYS"] = ":".join(
+            f"{resource}=/proc/self/fd/{fd}/{name}" for resource, name in names.items()
+        )
+    except Exception as error:  # any failure must still open the file manager
+        print(f"nautilus-tabs: starting without the tab bar change: {error}", file=sys.stderr)
+    os.execv(NAUTILUS, [NAUTILUS, *sys.argv[1:]])
+
+
+if __name__ == "__main__":
+    main()
